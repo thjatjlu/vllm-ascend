@@ -1206,6 +1206,11 @@ class NPUWorker(GPUWorker):
         set_random_seed(self.model_config.seed)
         # Skip startup objects in cyclic collections during inference, as GPUWorker does.
         freeze_gc_heap()
+        if steps := get_ascend_config().decode_step_timing_steps:
+            from vllm_ascend.profiler.decode_step_timing import install_decode_step_timing
+
+            trace_steps = self.profiler_config is not None and self.profiler_config.profiler == "torch"
+            install_decode_step_timing(self.model_runner, steps, trace_steps=trace_steps)
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall

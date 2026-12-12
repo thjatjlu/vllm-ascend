@@ -18,7 +18,8 @@ from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
+@pytest.mark.parametrize(("timing_steps", "profiler"), [(0, None), (2, None), (2, "torch")])
+def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager, timing_steps, profiler):
     from vllm_ascend.worker.worker import NPUWorker
 
     events: list[tuple[str] | tuple[str, int]] = []
@@ -32,6 +33,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         vllm_config=SimpleNamespace(compilation_config=compilation_config),
         model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
+        profiler_config=SimpleNamespace(profiler=profiler),
         model_runner=SimpleNamespace(
             _dummy_run=lambda size: events.append(("dummy", size)),
             capture_model=lambda: events.append(("capture",)),
@@ -43,9 +45,16 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
             side_effect=lambda worker: events.append(("kernels",)),
         ),
         patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
-        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
+        patch(
+            "vllm_ascend.worker.worker.get_ascend_config",
+            return_value=SimpleNamespace(enable_cpu_binding=False, decode_step_timing_steps=timing_steps),
+        ),
         patch("vllm_ascend.worker.worker.set_random_seed", side_effect=lambda seed: events.append(("seed", seed))),
         patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append(("freeze_gc",))),
+        patch(
+            "vllm_ascend.profiler.decode_step_timing.install_decode_step_timing",
+            side_effect=lambda *args, **kwargs: events.append(("timing",)),
+        ) as install_timing,
     ):
         profile.return_value.supports.return_value = False
         NPUWorker.compile_or_warm_up_model(worker)
@@ -53,6 +62,11 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     if not enforce_eager:
         expected.append(("capture",))
     expected.extend([("seed", 0), ("freeze_gc",)])
+    if timing_steps:
+        expected.append(("timing",))
+        install_timing.assert_called_once_with(worker.model_runner, timing_steps, trace_steps=profiler == "torch")
+    else:
+        install_timing.assert_not_called()
     assert events == expected
 
 
