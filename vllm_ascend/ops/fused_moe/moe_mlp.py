@@ -20,9 +20,24 @@ import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+
+
+def use_draft_shared_expert_overlap() -> bool:
+    config = get_mrv2_draft_routing_config()
+    if config is None or config.scheduler_config.max_num_seqs != 1:
+        return False
+    parallel = config.parallel_config
+    return (
+        get_ascend_config().low_latency_tp
+        and parallel.tensor_parallel_size == 8
+        and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+        and not parallel.enable_expert_parallel
+        and config.model_config.hf_config.model_type == "glm5_next_mtp"
+    )
 
 
 def maybe_record_event() -> torch.npu.Event | None:
@@ -41,7 +56,7 @@ def maybe_record_event() -> torch.npu.Event | None:
         # Ascend config not initialized yet (e.g. unit-test or early-tracing
         # contexts): fall back to the unconditional record.
         return torch.npu.current_stream().record_event()
-    if overlap:
+    if overlap or use_draft_shared_expert_overlap():
         return torch.npu.current_stream().record_event()
     return None
 

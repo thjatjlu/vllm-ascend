@@ -1205,7 +1205,24 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             assert indexer_scale_cache is not None
             query = q_values
             indexer_op = partial(self._pool_key_indexer_fp8, k_descale=indexer_scale_cache[..., 0])
-            select = partial(self._pool_key_indexer, indexer_op)
+            if (
+                selected_row is not None
+                and row_shard is None
+                and query.shape[0] == 1
+                and get_tp_group().world_size == 8
+            ):
+                # The selected-row handle exists only while building this MTP
+                # capture. FULL graphs intentionally execute their Python body
+                # with nested cudagraph_runtime_mode=NONE.
+                from vllm_ascend.ops.glm5next_history_shard import sharded_pool_key_indexer
+
+                logger.info_once(
+                    "Using TP-striped GLM selected PKI; aclgraph_capture=%s",
+                    torch.npu.is_current_stream_capturing(),
+                )
+                select = partial(sharded_pool_key_indexer, scoring=scoring, indexer_op=indexer_op, group=get_tp_group())
+            else:
+                select = partial(self._pool_key_indexer, indexer_op)
             extra = {}
         elif int8:
             assert indexer_scale_cache is not None

@@ -141,6 +141,18 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
         hidden_states, residual, _, _ = self.mtp_block(positions=positions, hidden_states=hidden_states, residual=None)
+        if (
+            getattr(self.mtp_block, "mtp_selected_rows", None) is not None
+            and positions.shape[0] == self.mtp_block.mtp_first_query_len
+            and not torch.compiler.is_compiling()
+        ):
+            assert hidden_states.shape[0] == residual.shape[0] == 1
+            logger.info_once(
+                "Captured GLM MTP selected FFN with actual input rows=%d and output rows=%d (first query=%d).",
+                residual.shape[0],
+                hidden_states.shape[0],
+                positions.shape[0],
+            )
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
         if hidden_states.shape[0] == 1 and positions.shape[0] > 1:
             # The first-draft API reads only the selected row for logits and
@@ -320,6 +332,29 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             block.mtp_first_query_len = 0
             if select_query:
                 sfa.mtp_query_selection = None
+
+    @contextmanager
+    def capture_selected_mtp_prefill_forward(self):
+        # The initial dummy forward can compile the generic six-row FFN before
+        # last_token_indices is available. Record the row-specific Python
+        # forward into the first ACL graph; the later graph keeps its compiled
+        # callable. The captured graph is still replayed as a single unit.
+        layers = self.model._mtp_layers
+        if len(layers) != 1 or layers[0].mtp_block.mtp_selected_rows is None:
+            yield
+            return
+        previous = self.do_not_compile
+        logger.info_once(
+            "Capturing GLM MTP selected FFN through model.forward, model=%s previous_do_not_compile=%s aot=%s.",
+            type(self).__name__,
+            previous,
+            getattr(self, "aot_compiled_fn", None) is not None,
+        )
+        self.do_not_compile = True
+        try:
+            yield
+        finally:
+            self.do_not_compile = previous
 
     def unused_cache_layers_for_draft_decode_capture(self) -> tuple[str, ...]:
         # Only the B1 selected FP8 path captures this state. A draft which

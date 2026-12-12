@@ -45,6 +45,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
 )
+from vllm_ascend.ops.fused_moe.moe_mlp import use_draft_shared_expert_overlap
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
 from vllm_ascend.ops.triton.pad_rows import pad_rows
@@ -162,7 +163,9 @@ class AscendSharedExperts:
         self.quant_type = quant_type
         self.lora_context = None
         ascend_config = get_ascend_config()
-        self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
+        self.multistream_overlap = ascend_config.multistream_overlap_shared_expert or use_draft_shared_expert_overlap()
+        if self.multistream_overlap and not ascend_config.multistream_overlap_shared_expert:
+            logger.info_once("Overlapping the GLM single-request TP draft shared expert")
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
         if shared_expert_tp_enable():

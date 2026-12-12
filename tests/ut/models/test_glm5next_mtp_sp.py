@@ -260,3 +260,21 @@ def test_reused_draft_metadata_requires_an_inactive_indexer(skip, owns_cache, ca
         num_mtp_layers=1, _mtp_mla_attns=[SimpleNamespace(mla_attn=SimpleNamespace(impl=attention))]
     )
     assert mtp_module.Glm5NextMTP.unused_cache_layers_for_draft_decode_capture(SimpleNamespace(model=model)) == expected
+
+
+@pytest.mark.parametrize("selected,previous", [(False, False), (True, False), (True, True)])
+def test_selected_prefill_restores_compile_mode_on_exception(selected, previous):
+    from vllm_ascend.models.glm5next import mtp as mtp_module
+
+    slot = torch.zeros(1, dtype=torch.long) if selected else None
+    predictor = SimpleNamespace(
+        do_not_compile=previous,
+        model=SimpleNamespace(_mtp_layers=[SimpleNamespace(mtp_block=SimpleNamespace(mtp_selected_rows=slot))]),
+    )
+    with (
+        pytest.raises(RuntimeError, match="capture failed"),
+        mtp_module.Glm5NextMTP.capture_selected_mtp_prefill_forward(predictor),
+    ):
+        assert predictor.do_not_compile is (selected or previous)
+        raise RuntimeError("capture failed")
+    assert predictor.do_not_compile is previous

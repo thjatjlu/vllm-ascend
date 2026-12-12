@@ -18,7 +18,7 @@
 #
 import logging
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from typing import TYPE_CHECKING, Any
 
@@ -422,8 +422,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if self.prefill_cudagraph_manager.use_breakable_cg:
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
         self.on_prefill_begin(self.max_num_reqs)
+        selected_forward = getattr(self.model, "capture_selected_mtp_prefill_forward", None)
         with (
             build_attn_metadata_wrapper(),
+            selected_forward() if selected_forward is not None else nullcontext(),
         ):
             self.prefill_cudagraph_manager.capture(
                 self._prefill,
