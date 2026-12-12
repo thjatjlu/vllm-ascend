@@ -915,3 +915,24 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
     else:
         quantize.assert_not_called()
         assert not {"q_descale", "k_descale", "quant_mode"} & native.call_args.kwargs.keys()
+
+
+@pytest.mark.parametrize("selected", range(6))
+@pytest.mark.parametrize("length", [6, 8192, 1048323, 1048324])
+def test_single_mtp_scoring_preserves_source_and_causal_history(selected, length):
+    source = _indexer_metadata(6)
+    source.cum_query_lens = torch.tensor([6], dtype=torch.int64)
+    source.raw_seq_lens = torch.tensor([length], dtype=torch.int32)
+    source.seq_lens = torch.tensor([length // 4], dtype=torch.int64)
+    source.pool_tail = torch.tensor([length % 4], dtype=torch.int64)
+    source.positions = torch.arange(length - 6, length)
+    selected_row = torch.tensor([selected], dtype=torch.int64)
+    narrowed = source.for_selected_mtp_row(selected_row)
+    assert narrowed.write_metadata is source
+    assert narrowed.block_table is source.block_table
+    assert narrowed.positions.tolist() == [length - 6 + selected]
+    assert narrowed.cum_query_lens.tolist() == [1]
+    assert narrowed.seq_lens.item() * 4 + narrowed.pool_tail.item() == length - 6 + selected + 1
+    assert source.raw_seq_lens.item() == length
+    assert source.cum_query_lens.item() == 6
+    assert source.positions.numel() == 6

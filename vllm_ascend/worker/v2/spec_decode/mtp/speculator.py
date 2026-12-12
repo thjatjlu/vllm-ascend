@@ -17,8 +17,10 @@
 # AscendMTPSpeculator layers the shared Ascend draft loop
 # (AscendTargetDependentARSpeculator) on upstream MTPSpeculator. All MLA-specific
 # handling lives in the base, gated by is_mla.
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
 
@@ -26,4 +28,25 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     """Ascend MTP speculator (MLA draft). All MLA handling is in the base
     (AscendTargetDependentARSpeculator)"""
 
-    pass
+    def capture(self) -> None:
+        parallel = self.vllm_config.parallel_config
+        enable = getattr(self.model, "capture_single_request_tail", None)
+        if (
+            enable is None
+            or self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or not get_ascend_config().low_latency_tp
+            or self.max_num_reqs != 1
+            or parallel.tensor_parallel_size <= 1
+            or parallel.data_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.enable_expert_parallel
+            or parallel.enable_eplb
+            or parallel.use_sequence_parallel_moe
+        ):
+            return super().capture()
+        # The input-preparation kernel rewrites this existing device slot with
+        # the last non-rejected row before each first-draft replay.
+        with enable(self.last_token_indices[:1], self.num_speculative_steps + 1):
+            super().capture()

@@ -859,6 +859,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
     _decode_o_proj_out: bool = False
+    mtp_query_selection: tuple[torch.Tensor, int] | None = None
 
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
@@ -2413,6 +2414,10 @@ class AscendSFAImpl(MLAAttentionImpl):
         # A sharded-decode PCP rank can own no request but must still write
         # and gather KV with the other ranks.
         has_local_query = attn_metadata.num_actual_tokens > 0
+        selection = self.mtp_query_selection
+        selected = (
+            selection[0] if selection is not None and not self.skip_topk and num_input_tokens == selection[1] else None
+        )
         if self.runtime_has_indexer:
             # One unified indexer call: k path -> cache write -> top-k
             # selection (the selection kernel reads the freshly written
@@ -2425,19 +2430,26 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert indexer_attn_metadata is not None
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
-            topk_indices = self.indexer(
-                hidden_states,
-                q_c,
-                k_hidden_states,
-                indexer_attn_metadata,
-                compute_topk=not self.skip_topk
-                and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
-            )
+            if selected is not None:
+                # Only the score/query side gets the selected row. The KPool
+                # and rollback-tail cache writers receive the full Q6 input.
+                topk_indices = self.indexer.impl(
+                    hidden_states, q_c, k_hidden_states, indexer_attn_metadata, selected_row=selected
+                )
+            else:
+                topk_indices = self.indexer(
+                    hidden_states,
+                    q_c,
+                    k_hidden_states,
+                    indexer_attn_metadata,
+                    compute_topk=not self.skip_topk
+                    and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
+                )
             # Release pending indexer receive buffers after their consumer.
             k_hidden_states = None
             if self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
-            elif self.use_index_cache and has_local_query:
+            elif self.use_index_cache and has_local_query and selected is None:
                 self._update_indexcache_topk_indices(topk_indices)
         elif self.skip_topk:
             # Static shared-index layers keep no runtime indexer cache and
@@ -2445,6 +2457,18 @@ class AscendSFAImpl(MLAAttentionImpl):
             topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
         else:
             raise RuntimeError(f"skip_topk is False but indexer is None. layer_name={self.layer_name}.")
+
+        if selected is not None:
+            # Preserve the original causal cutoff after rebasing Q6 to Q1.
+            # The native NoPE FP8 path below broadcasts the selected O result
+            # into the preallocated Q6 output; only its selected row is read.
+            ql_nope = ql_nope.index_select(0, selected)
+            # GLM NoPE gives q_pe an empty last dimension. Passing None
+            # avoids an empty gather and the corresponding zero-width concat.
+            q_pe = None
+            visible = actual_seq_lengths_key - actual_seq_lengths_query + selected + 1
+            actual_seq_lengths_key = visible.clamp_min(0).to(actual_seq_lengths_key.dtype)
+            actual_seq_lengths_query = actual_seq_lengths_query.clamp(max=1)
 
         # Notify for every layer that wrote the cache, not just indexer layers:
         # by this point all of the layer's KV (main + indexer) has been

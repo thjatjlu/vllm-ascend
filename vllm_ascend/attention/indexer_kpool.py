@@ -3,7 +3,7 @@
 """Cache metadata and execution backends for the GLM-Next pooled indexer."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from importlib import import_module
 from typing import Any
@@ -245,6 +245,20 @@ class AscendIndexerKPoolMetadata:
     pcp_local_token_count: int = 0
     # Per-rank contiguous scoring slice, or None for the replicated path.
     indexer_row_shard: AscendIndexerKPoolRowShard | None = None
+
+    def for_selected_mtp_row(self, row: torch.Tensor) -> "AscendIndexerKPoolMetadata":
+        # Causal PKI is right aligned: raw_len-Q+row+1 is the same visible
+        # history as that row had when scored as part of the complete Q6.
+        assert self.cum_query_lens is not None and self.raw_seq_lens is not None and self.pool_tail is not None
+        visible = (self.raw_seq_lens - self.cum_query_lens + row + 1).clamp_min(0)
+        return replace(
+            self,
+            positions=self.positions.index_select(0, row),
+            seq_lens=(visible // self.compress_ratio).to(self.seq_lens.dtype),
+            pool_tail=(visible % self.compress_ratio).to(self.pool_tail.dtype),
+            cum_query_lens=self.cum_query_lens.clamp(max=1),
+            write_metadata=self,
+        )
 
 
 @dataclass
@@ -957,6 +971,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         k_hidden_states: torch.Tensor | Callable[[], torch.Tensor],
         indexer_metadata: Any,
         compute_topk: bool = True,
+        *,
+        selected_row: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if not isinstance(indexer_metadata, AscendIndexerKPoolMetadata):
             raise TypeError("GLM KPool backend requires AscendIndexerKPoolMetadata.")
@@ -987,8 +1003,14 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             row_start, row_stop = 0, num_tokens
             if row_shard is not None:
                 row_start, row_stop = row_shard.start, row_shard.stop
-            q_values = self.wq_b(q_c[row_start:row_stop])[0].view(row_stop - row_start, self.n_head, self.head_dim)
-            weights = F.linear(hidden[row_start:row_stop].float(), self._head_weight_f32).to(q_values.dtype)
+            q_inputs, weight_inputs = q_c[row_start:row_stop], hidden[row_start:row_stop]
+            if selected_row is not None:
+                assert row_shard is None and indexer_metadata.write_metadata is None
+                q_inputs = q_inputs.index_select(0, selected_row)
+                weight_inputs = weight_inputs.index_select(0, selected_row)
+                indexer_metadata = indexer_metadata.for_selected_mtp_row(selected_row)
+            q_values = self.wq_b(q_inputs)[0].view(q_inputs.shape[0], self.n_head, self.head_dim)
+            weights = F.linear(weight_inputs.float(), self._head_weight_f32).to(q_values.dtype)
             weights = weights * (self.softmax_scale * self.n_head**-0.5)
 
         indexer_cache, *scale_caches = self._bound_caches(self.k_cache)
@@ -1005,6 +1027,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             tail_metadata,
             compute_topk=compute_topk,
             indexer_scale_cache=indexer_scale_cache,
+            **({"selected_row": selected_row} if selected_row is not None else {}),
         )
 
     def _init_cann_ops(self) -> None:
@@ -1045,6 +1068,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         *,
         compute_topk: bool,
         indexer_scale_cache: torch.Tensor | None = None,
+        selected_row: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         cache_metadata = indexer_metadata.write_metadata or indexer_metadata
         num_tokens = q_values.shape[0] if q_values is not None else indexer_metadata.positions.shape[0]
@@ -1207,6 +1231,14 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             mask_mode=3,
             **extra,
         )
+        if selected_row is not None:
+            assert output_buffer is not None
+            # Preserve the originally addressed row for on_prefill_end() and
+            # its Q1 reuse. Fill the padded columns to -1 just like Q6 packing.
+            scratch = torch.empty_like(output_buffer[:1])
+            output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, scratch)
+            output_buffer.index_copy_(0, selected_row, scratch)
+            return output
         output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, output_buffer)
         if row_shard is not None and self.topk_indices_buffer is not None:
             _exchange_row_shard_topk(self.topk_indices_buffer, row_shard, output_width)

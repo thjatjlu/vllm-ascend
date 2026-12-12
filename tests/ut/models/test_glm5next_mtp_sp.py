@@ -143,3 +143,89 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
     expected_collectives = ["ag_attention", "rs", "ag_output"] * 3 if use_sp else []
     assert collectives == expected_collectives
     torch.testing.assert_close(embeds, original_embeds)
+
+
+@pytest.mark.parametrize("accepted_index", range(6))
+def test_first_draft_selects_dynamic_row_after_attention(monkeypatch, accepted_index):
+    num_tokens = 6
+    block = model_module.Glm5NextDecoderLayer.__new__(model_module.Glm5NextDecoderLayer)
+    nn.Module.__init__(block)
+    block.mhc = False
+    block.is_mtp_layer = True
+    block.is_sequence_parallel = False
+    block._mlp_is_moe = True
+    block.self_attn = _Attention()
+    block.input_layernorm = _Norm()
+    block.post_attention_layernorm = _Norm()
+    block.mlp = _MoE()
+    block.mtp_selected_rows = None
+    block.mtp_first_query_len = num_tokens
+
+    predictor = mtp_module.Glm5NextMultiTokenPredictorLayer.__new__(mtp_module.Glm5NextMultiTokenPredictorLayer)
+    nn.Module.__init__(predictor)
+    predictor.enorm = _Norm()
+    predictor.hnorm = _Norm()
+    predictor.eh_proj = nn.Identity()
+    predictor.mtp_block = block
+    predictor.shared_head = nn.Module()
+    predictor.shared_head.norm = _Norm()
+    monkeypatch.setattr(torch.ops.vllm, "glm5next_mtp_eh_norm", lambda p, e, h, *args: e + h)
+
+    positions = torch.arange(num_tokens)
+    hidden = torch.arange(num_tokens * HIDDEN_SIZE, dtype=torch.float32).reshape(num_tokens, HIDDEN_SIZE)
+    embeds = torch.zeros_like(hidden)
+    baseline, _ = predictor(positions, positions, hidden, embeds)
+    expected_attention_input = block.self_attn.hidden_states.clone()
+    # The capture-time pointer is reused when the actual accepted position changes.
+    slot = torch.zeros(1, dtype=torch.int64)
+    block.mtp_selected_rows = slot
+    slot.fill_(accepted_index)
+    observed = []
+    block.mlp.register_forward_pre_hook(lambda _, args: observed.append(args[0].shape[0]))
+    optimized, feedback = predictor(positions, positions, hidden, embeds)
+    torch.testing.assert_close(block.self_attn.hidden_states, expected_attention_input, rtol=0, atol=0)
+    assert observed == [1]
+    assert feedback is optimized
+    torch.testing.assert_close(optimized[slot], baseline[slot], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "main_dtype,index_dtype,oproj_tp,offload,enabled",
+    [
+        ("fp8", torch.float8_e4m3fn, 1, False, True),
+        ("int8", torch.float8_e4m3fn, 1, False, False),
+        ("fp8", torch.int8, 1, False, False),
+        ("fp8", torch.float8_e4m3fn, 2, False, False),
+        ("fp8", torch.float8_e4m3fn, 1, True, False),
+    ],
+)
+def test_capture_selection_requires_packed_fp8_and_native_output(
+    monkeypatch, main_dtype, index_dtype, oproj_tp, offload, enabled
+):
+    cfg = SimpleNamespace(finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=oproj_tp))
+    monkeypatch.setattr(mtp_module, "get_ascend_config", lambda: cfg)
+    impl = mtp_module.Glm5NextKPoolIndexerBackend.__new__(mtp_module.Glm5NextKPoolIndexerBackend)
+    nn.Module.__init__(impl)
+    impl.k_cache = SimpleNamespace(dtype=index_dtype)
+    impl.topk_indices_buffer = torch.empty((6, 16), dtype=torch.int32)
+    sfa = object.__new__(mtp_module.AscendSFAImpl)
+    sfa.qk_rope_head_dim = 0
+    sfa.kv_cache_dtype = main_dtype
+    sfa.store_kv_cache_on_host = offload
+    sfa.g_proj = sfa._parallel_o_proj = None
+    sfa.indexer = SimpleNamespace(impl=impl)
+    sfa.topk_indices_buffer = impl.topk_indices_buffer
+    block = SimpleNamespace()
+    predictor = SimpleNamespace(
+        model=SimpleNamespace(
+            num_mtp_layers=1,
+            _mtp_layers=[SimpleNamespace(mtp_block=block)],
+            _mtp_mla_attns=[SimpleNamespace(mla_attn=SimpleNamespace(impl=sfa))],
+        )
+    )
+    slot = torch.zeros(1, dtype=torch.int64)
+    with mtp_module.Glm5NextMTP.capture_single_request_tail(predictor, slot, 6):
+        assert block.mtp_selected_rows is slot
+        assert (sfa.mtp_query_selection is not None) is enabled
+    assert block.mtp_selected_rows is None and block.mtp_first_query_len == 0
+    assert sfa.mtp_query_selection is None

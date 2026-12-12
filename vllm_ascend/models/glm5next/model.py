@@ -317,6 +317,8 @@ class Glm5NextDecoderLayer(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.num_experts = config.n_routed_experts
         self.is_mtp_layer = is_mtp_layer
+        self.mtp_selected_rows: torch.Tensor | None = None
+        self.mtp_first_query_len = 0
         self.mhc = config.mhc
         is_kda_layer = not is_mtp_layer and _is_kda_layer(config, layer_idx)
         self.layer_kind = "kda" if is_kda_layer else "mla"
@@ -441,6 +443,12 @@ class Glm5NextDecoderLayer(nn.Module):
             )
             if mtp_sequence_parallel:
                 attn_output = sp_reduce_scatter(pad_sequence_parallel_tokens(attn_output))
+            # Stop after the full-q attention has updated KV, pooled keys and
+            # per-row top-k indices. The remainder of this final MTP layer is
+            # row-local, including expert selection in pure TP deployment.
+            if self.mtp_selected_rows is not None and positions.shape[0] == self.mtp_first_query_len:
+                attn_output = torch.index_select(attn_output, 0, self.mtp_selected_rows)
+                residual = torch.index_select(residual, 0, self.mtp_selected_rows)
             hidden_states, residual = self.post_attention_layernorm(attn_output, residual=residual)
             if self._mlp_is_moe:
                 hidden_states = self.mlp(hidden_states, already_sequence_parallel=mtp_sequence_parallel)

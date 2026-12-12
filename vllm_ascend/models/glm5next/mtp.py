@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -27,6 +29,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
 
@@ -137,6 +141,10 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         # feeds both draft logits and the next recycled hidden state.
         hidden_states, residual, _, _ = self.mtp_block(positions=positions, hidden_states=hidden_states, residual=None)
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
+        if hidden_states.shape[0] == 1 and positions.shape[0] > 1:
+            # The first-draft API reads only the selected row for logits and
+            # feedback. Keep its original Q-row index contract as a view.
+            hidden_states = hidden_states.expand(positions.shape[0], -1)
         return hidden_states, hidden_states
 
 
@@ -258,6 +266,46 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         if self.is_rot_weight_used:
             self.rot = nn.Linear(self.config.hidden_size, self.config.hidden_size, bias=False)
         self.set_moe_parameters()
+
+    @contextmanager
+    def capture_single_request_tail(self, indices: torch.Tensor, first_query_len: int):
+        # Only the real first-draft model has a single terminal decoder block.
+        # Captured index_select reads this same slot on every graph replay.
+        if self.model.num_mtp_layers != 1:
+            yield
+            return
+        block = self.model._mtp_layers[0].mtp_block
+        sfa = self.model._mtp_mla_attns[0].mla_attn.impl
+        # Use only the native TP NoPE/packed-FP8 kernel and its own shared
+        # index buffer. Other attention implementations keep their normal Q6.
+        select_query = (
+            type(sfa) is AscendSFAImpl
+            and sfa.qk_rope_head_dim == 0
+            and sfa.kv_cache_dtype == "fp8"
+            and not sfa.store_kv_cache_on_host
+            and get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size <= 1
+            and sfa.g_proj is None
+            and sfa._parallel_o_proj is None
+            and isinstance(getattr(sfa.indexer, "impl", None), Glm5NextKPoolIndexerBackend)
+            and sfa.indexer.impl.enable_sparse_li_c8
+            and sfa.topk_indices_buffer is not None
+            and sfa.topk_indices_buffer is sfa.indexer.impl.topk_indices_buffer
+        )
+        logger.info_once(
+            "Capturing single-request GLM MTP first graph with selected-row FFN and selected-row PKI/SFA=%s.",
+            select_query,
+        )
+        block.mtp_selected_rows = indices
+        block.mtp_first_query_len = first_query_len
+        if select_query:
+            sfa.mtp_query_selection = (indices, first_query_len)
+        try:
+            yield
+        finally:
+            block.mtp_selected_rows = None
+            block.mtp_first_query_len = 0
+            if select_query:
+                sfa.mtp_query_selection = None
 
     def set_moe_parameters(self):
         self.num_moe_layers = self.config.num_nextn_predict_layers
