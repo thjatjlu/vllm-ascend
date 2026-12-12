@@ -29,13 +29,15 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     (AscendTargetDependentARSpeculator)"""
 
     def capture(self) -> None:
+        if self.max_num_reqs != 1:
+            return super().capture()
+        enable = getattr(getattr(self, "model", None), "capture_single_request_tail", None)
+        if enable is None:
+            return super().capture()
         parallel = self.vllm_config.parallel_config
-        enable = getattr(self.model, "capture_single_request_tail", None)
         if (
-            enable is None
-            or self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
             or not get_ascend_config().low_latency_tp
-            or self.max_num_reqs != 1
             or parallel.tensor_parallel_size <= 1
             or parallel.data_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
