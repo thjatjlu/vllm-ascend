@@ -12,6 +12,7 @@ from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 from vllm_ascend.models.glm5next import mtp as mtp_module
+from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 
 
 def _draft_pp_context(pp_size):
@@ -90,3 +91,20 @@ def test_mtp_specific_embedding_takes_precedence(mtp, shared_first):
 def test_embedding_does_not_hide_missing_mtp_layer(mtp):
     with pytest.raises(ValueError, match="layer 45 weights missing"):
         mtp.load_weights([("model.embed_tokens.weight", torch.ones(8, 4))])
+
+
+def test_full_draft_embedding_retained_with_sharded_target(mtp):
+    tables = torch.arange(96, dtype=torch.bfloat16).reshape(24, 4)
+    draft = AscendVocabParallelEmbedding(24, 4, params_dtype=tables.dtype, padding_size=8, disable_tp=True)
+    mtp.model.embed_tokens = draft
+    mtp.load_weights([("model.language_model.embed_tokens.weight", tables), _mtp_weight()])
+    # Reuse the real upstream model-loading path: equal full/shard values on
+    # the overlapping vocabulary must not make this a shared target table.
+    target = SimpleNamespace(embed_tokens=nn.Embedding.from_pretrained(tables[:3].clone()))
+    with _draft_pp_context(1):
+        eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
+    assert mtp.model.embed_tokens is draft
+    assert draft.weight.shape == tables.shape
+    assert draft.output_reduce_group is None
+    token_ids = torch.tensor([0, 2, 3, 11, 22, 23])
+    torch.testing.assert_close(draft._forward_standard(token_ids), tables[token_ids], rtol=0, atol=0)

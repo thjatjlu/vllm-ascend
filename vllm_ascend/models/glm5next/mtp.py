@@ -26,6 +26,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
 
@@ -154,10 +155,24 @@ class Glm5NextMultiTokenPredictor(nn.Module):
                 )
             }
         )
+        # A single-request TP draft can trade one embedding table per rank for
+        # removing its mask and all-reduce on every autoregressive draft step.
+        ascend_config = get_ascend_config()
+        parallel = vllm_config.parallel_config
+        replicate_embedding = (
+            ascend_config.low_latency_tp
+            and vllm_config.scheduler_config.max_num_seqs == 1
+            and parallel.tensor_parallel_size > 1
+            and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+            and parallel.decode_context_parallel_size == parallel.prefill_context_parallel_size == 1
+            and not parallel.enable_expert_parallel
+            and ascend_config.finegrained_tp_config.embedding_tensor_parallel_size <= 1
+        )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             prefix=maybe_prefix(prefix, "embed_tokens"),
+            disable_tp=replicate_embedding,
         )
         # Plain list for the per-propose lookup: ModuleDict[str(...)] builds a
         # string and hashes it on every draft step.

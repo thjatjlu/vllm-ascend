@@ -665,6 +665,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    low_latency_tp: bool = False
     decode_step_timing_steps: int = Field(default=0, ge=0, le=64)
     shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
