@@ -93,6 +93,7 @@ def _make_runner(*args, **kwargs):
     runner.eplb = SimpleNamespace(suppress=nullcontext, step=Mock())  # type: ignore[assignment]
     # Set by NPUModelRunner.__init__ on real instances.
     runner._finegrained_tp_requires_graph = False
+    runner._defer_decode_length_wait = False
     # Empty groups keep prepare_dummy_attn's V4.1 ring-state prep a no-op;
     # these tests focus on buffer refresh / upstream passthrough only.
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
@@ -2121,6 +2122,51 @@ def _run_prepare_inputs(
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
         return prepared, batch
+
+
+@pytest.mark.parametrize("accepted_drafts", [0, 2, 5])
+@pytest.mark.parametrize("eligible", [True, False])
+def test_decode_length_wait_preserves_rejection_and_submission_order(accepted_drafts, eligible):
+    runner, output, state, desc = _prepare_inputs_runner(full_cg=True, speculator=True)
+    runner._defer_decode_length_wait = True
+    runner.decode_query_len = desc.uniform_token_count = state.num_tokens = desc.num_tokens = 6
+    runner.num_speculative_steps = 5
+    desc.num_reqs = 1
+    state.req_ids = ["r0"]
+    state.num_scheduled_tokens = np.array([6], dtype=np.int32)
+    state.idx_mapping_np = np.array([0], dtype=np.int32)
+    state.has_prefill = False
+    state.is_prefilling_np = np.array([False])
+    state.num_computed_prefill_tokens_np = state.prefill_len_np = np.array([12], dtype=np.int32)
+    state.decode_graph_eligible = eligible
+    output.num_scheduled_tokens = {"r0": 6}
+    output.scheduled_spec_decode_tokens = {"r0": [1, 2, 3, 4, 5]}
+    prior_length = 12
+    corrected = prior_length + 1 + accepted_drafts
+    runner.req_states.num_computed_tokens_cpu[0] = prior_length + 6
+    runner.req_states.num_computed_tokens_np = runner.req_states.num_computed_tokens_cpu.numpy()
+    runner.req_states.num_computed_tokens.gpu[0] = corrected
+    events = []
+
+    def wait_for_snapshot():
+        events.append("wait")
+        runner.num_computed_tokens_cpu[0] = corrected
+
+    def combine_inputs(*_args):
+        events.append("submit")
+        return torch.arange(6, dtype=torch.int32)
+
+    def read_attention_state(*_args):
+        events.append("attention")
+        assert runner.input_buffers.seq_lens_cpu[0] == corrected + 6
+        return "attn"
+
+    runner.num_computed_tokens_event.synchronize.side_effect = wait_for_snapshot
+    with patch.object(runner, "_get_input_attn_state", side_effect=read_attention_state):
+        _run_prepare_inputs(runner, output, state, desc, combine_tokens=combine_inputs)
+
+    assert events == (["submit", "wait", "attention"] if eligible else ["wait", "attention", "submit"])
+    assert runner.req_states.num_computed_tokens_cpu[0] == corrected
 
 
 def test_prepare_inputs_common_path():

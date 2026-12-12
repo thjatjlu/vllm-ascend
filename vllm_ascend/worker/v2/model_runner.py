@@ -207,6 +207,22 @@ class NPUModelRunner(GPUModelRunner):
         set_potential_max_tokens(vllm_config)
         parallel_config = vllm_config.parallel_config
 
+        spec = vllm_config.speculative_config
+        self._defer_decode_length_wait = (
+            self.ascend_config.low_latency_tp
+            and vllm_config.scheduler_config.max_num_seqs == 1
+            and spec is not None
+            and spec.method == "mtp"
+            and spec.num_speculative_tokens == 5
+            and model_config.hf_text_config.model_type in ("glm5_next", "glm5_next_text")
+            and parallel_config.tensor_parallel_size > 1
+            and not parallel_config.enable_expert_parallel
+            and parallel_config.data_parallel_size == 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+        )
+
         spec_pp_support = resolve_spec_pp_support(vllm_config)
         with torch_cuda_wrapper():
             super().__init__(vllm_config, device)
@@ -994,6 +1010,16 @@ class NPUModelRunner(GPUModelRunner):
         mask[num_tokens:].fill_(True)
         return mask
 
+    def _get_input_attn_state(self, num_reqs, num_scheduled_tokens, num_valid_tokens):
+        return build_attn_state(
+            self.vllm_config,
+            self.input_buffers.seq_lens_np,
+            num_reqs,
+            num_scheduled_tokens,
+            num_valid_tokens,
+            kv_cache_config=self.kv_cache_config,
+        )
+
     def _prepare_inputs_impl(
         self,
         scheduler_output: SchedulerOutput,
@@ -1019,7 +1045,20 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        defer_length_wait = (
+            self._defer_decode_length_wait
+            and len(req_ids) == 1
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and num_tokens == num_tokens_after_padding == self.decode_query_len
+            and batch_req_state.decode_graph_eligible
+            and not batch_req_state.has_prefill
+            and not batch_req_state.is_prefilling_np[0]
+            and self.adaptive_verification is None
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and len(scheduler_output.scheduled_spec_decode_tokens.get(req_ids[0], ())) == self.num_speculative_steps
+        )
+        if not defer_length_wait:
+            self._update_seq_lens_cpu(scheduler_output, req_ids)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1035,14 +1074,9 @@ class NPUModelRunner(GPUModelRunner):
                 ],
                 dtype=np.int32,
             )
-        attn_state = build_attn_state(
-            self.vllm_config,
-            self.input_buffers.seq_lens_np,
-            num_reqs,
-            num_scheduled_tokens_np,
-            num_valid_tokens,
-            kv_cache_config=self.kv_cache_config,
-        )
+        attn_state = None
+        if not defer_length_wait:
+            attn_state = self._get_input_attn_state(num_reqs, num_scheduled_tokens_np, num_valid_tokens)
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
@@ -1206,6 +1240,14 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
         )
+
+        if defer_length_wait:
+            # Input kernels above are submitted to the current compute stream.
+            # They read rejection-corrected device state, without consulting
+            # the CPU mirror. Consume the D2H snapshot before the first host
+            # length reader and before constructing attention metadata.
+            self._update_seq_lens_cpu(scheduler_output, req_ids)
+            attn_state = self._get_input_attn_state(num_reqs, num_scheduled_tokens_np, num_valid_tokens)
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
