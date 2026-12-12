@@ -26,7 +26,8 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_mrv2_draft_routing_config, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -372,12 +373,23 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     fused_activations = frozenset({"silu", "swiglustep"})
     supports_eplb = True
 
+    _use_count_group_list = False
+
     def __init__(self):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        self._use_count_group_list = (
+            get_mrv2_draft_routing_config() is not None
+            and get_ascend_config().low_latency_tp
+            and vllm_config.scheduler_config.max_num_seqs == 1
+            and not vllm_config.parallel_config.enable_expert_parallel
+            and not self.use_expert_weight_list
+        )
+        if self._use_count_group_list:
+            logger.info_once("Using native MXFP8 expert counts for the single-request TP draft")
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
@@ -754,10 +766,15 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         layer = mlp_compute_input.layer
         assert layer is not None
 
+        # A5 accepts dense per-expert counts directly for this MXFP8 kernel.
+        group_list_type = 1 if self._use_count_group_list and mlp_compute_input.group_list_type == 1 else 0
         hidden_states, out_scale = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
             x=hidden_states,
             weight=self._get_weights(layer, "w13_weight"),
-            group_list=cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 0),
+            group_list=cumsum_group_list(
+                mlp_compute_input.group_list, mlp_compute_input.group_list_type, group_list_type
+            ),
+            **({"group_list_type": 1} if group_list_type == 1 else {}),
             weight_scale=self._get_weights(layer, "w13_weight_scale"),
             x_scale=pertoken_scale,
             dequant_mode=2,
