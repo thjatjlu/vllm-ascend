@@ -7,6 +7,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_ascend.attention.utils import PreprocessType
 from vllm_ascend.models.glm5next import model as model_module
 from vllm_ascend.models.glm5next import mtp as mtp_module
 
@@ -229,3 +230,33 @@ def test_capture_selection_requires_packed_fp8_and_native_output(
         assert (sfa.mtp_query_selection is not None) is enabled
     assert block.mtp_selected_rows is None and block.mtp_first_query_len == 0
     assert sfa.mtp_query_selection is None
+
+
+@pytest.mark.parametrize(
+    "skip,owns_cache,capturing,expected",
+    [
+        (True, False, True, ("draft.keys", "draft.tail")),
+        (False, False, True, ()),
+        (True, True, True, ()),
+        (True, False, False, ()),
+    ],
+)
+def test_reused_draft_metadata_requires_an_inactive_indexer(skip, owns_cache, capturing, expected):
+    attention = object.__new__(mtp_module.AscendSFAImpl)
+    attention._skip_topk = skip
+    attention.has_indexer = True
+    attention.skip_indexer_pre_process = not owns_cache
+    attention.mtp_query_selection = (torch.zeros(1), 6) if capturing else None
+    attention.preprocess_type = PreprocessType.NATIVE
+    attention.layerwise_kv_cache_hook = None
+    attention.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    attention.indexer = SimpleNamespace(
+        impl=SimpleNamespace(
+            k_cache=SimpleNamespace(prefix="draft.keys"),
+            tail_cache=SimpleNamespace(prefix="draft.tail"),
+        )
+    )
+    model = SimpleNamespace(
+        num_mtp_layers=1, _mtp_mla_attns=[SimpleNamespace(mla_attn=SimpleNamespace(impl=attention))]
+    )
+    assert mtp_module.Glm5NextMTP.unused_cache_layers_for_draft_decode_capture(SimpleNamespace(model=model)) == expected

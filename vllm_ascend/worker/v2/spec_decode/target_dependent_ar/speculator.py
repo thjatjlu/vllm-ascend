@@ -444,6 +444,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.decode_cudagraph_manager is not None
         self.on_multi_step_decode_begin(self.max_num_reqs)
         with (
+            self._draft_decode_capture_groups(),
             build_attn_metadata_wrapper(),
         ):
             self.decode_cudagraph_manager.capture(
@@ -456,6 +457,34 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 progress_bar_desc="Capturing decode CUDA graphs",
             )
         self.on_multi_step_decode_end(self.max_num_reqs)
+
+    @contextmanager
+    def _draft_decode_capture_groups(self):
+        # A shared-index draft may consume neither its indexer metadata nor
+        # its rollback ring for the later steps. The original group order and
+        # all group indices stay intact for actual slot mappings and SFA KV.
+        get_unused = getattr(getattr(self, "model", None), "unused_cache_layers_for_draft_decode_capture", None)
+        unused = set(get_unused()) if get_unused is not None else set()
+        if not unused:
+            yield
+            return
+        original = self.attn_groups
+        filtered = [
+            [group for group in groups if not group.layer_names or not unused.issuperset(group.layer_names)]
+            for groups in original
+        ]
+        live = [group for groups in filtered for group in groups]
+        if len(live) != 1 or live[0].backend is not AscendSFABackend or len(live[0].layer_names) != 1:
+            yield
+            return
+        self.attn_groups = filtered
+        self._q1_capture_metadata = {}
+        logger.info("Reusing single-request GLM MTP decode metadata in graph capture, excluding %s", sorted(unused))
+        try:
+            yield
+        finally:
+            self.attn_groups = original
+            self._q1_capture_metadata = None
 
     def _run_model(
         self,
@@ -581,6 +610,23 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         dcp_local_seq_lens: torch.Tensor | None = None,
     ) -> dict[str, Any] | None:
         """Build Ascend draft metadata for uniform and explicit query layouts."""
+        # The native NoPE SFA reads live views of slots, positions and
+        # device sequence lengths. The current request's manager block
+        # table stays fixed within this four-step graph. Always build step
+        # one, including on each warmup/capture invocation; its recorded map
+        # reads the fresh manager page IDs on every replay.
+        reuse = getattr(self, "_q1_capture_metadata", None)
+        if reuse is not None and step == 1:
+            reuse.clear()
+        eligible = (
+            reuse is not None
+            and num_reqs == 1
+            and batch_desc.num_tokens == 1
+            and step > 0
+            and self.input_buffers.positions.dtype == torch.int64
+        )
+        if eligible and step > 1 and "metadata" in reuse:
+            return reuse["metadata"]
         assert self.input_batch is not None
         seq_lens_cpu = None
         is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
@@ -631,6 +677,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             # Step 0 is draft prefill and skips this decode update.
             if step > 0:
                 self._update_decode_attn_metadata(attn_metadata, step, num_reqs)
+        if eligible and step == 1 and attn_metadata is not None:
+            reuse["metadata"] = attn_metadata
         return attn_metadata
 
     def build_draft_attn_metadatas(

@@ -1074,6 +1074,16 @@ class AscendSFAImpl(MLAAttentionImpl):
     def runtime_has_indexer(self) -> bool:
         return self.has_indexer and not getattr(self, "skip_indexer_pre_process", False)
 
+    def can_reuse_glm_mtp_decode_metadata(self) -> bool:
+        return (
+            self.mtp_query_selection is not None
+            and self.skip_topk
+            and not self.runtime_has_indexer
+            and self.preprocess_type == PreprocessType.NATIVE
+            and self.layerwise_kv_cache_hook is None
+            and self.vllm_config.kv_transfer_config is None
+        )
+
     @staticmethod
     def update_graph_params(
         update_stream,

@@ -31,6 +31,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
 
@@ -190,6 +191,19 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             self_attn = layer.mtp_block.self_attn
             assert isinstance(self_attn, Glm5NextMLAAttention)
             self._mtp_mla_attns.append(self_attn.mla_attn)
+            if (
+                replicate_embedding
+                and parallel.tensor_parallel_size == 8
+                and is_950()
+                and vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.num_speculative_tokens == 5
+            ):
+                # Kept alive across ACL graph replays. The decoder toggles skip_topk
+                # only for the four single-query drafts that reuse the first draft's indices.
+                impl = self_attn.mla_attn.mla_attn.impl
+                impl.glm_mtp_split_query_ends = torch.tensor(
+                    [17], dtype=torch.int32, device=current_platform.device_type
+                )
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
     def set_skip_topk(self, skip: bool):
@@ -306,6 +320,17 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             block.mtp_first_query_len = 0
             if select_query:
                 sfa.mtp_query_selection = None
+
+    def unused_cache_layers_for_draft_decode_capture(self) -> tuple[str, ...]:
+        # Only the B1 selected FP8 path captures this state. A draft which
+        # still maintains its own KPool cache needs both metadata builders.
+        if self.model.num_mtp_layers != 1:
+            return ()
+        sfa = self.model._mtp_mla_attns[0].mla_attn.impl
+        if type(sfa) is not AscendSFAImpl or not sfa.can_reuse_glm_mtp_decode_metadata():
+            return ()
+        indexer = sfa.indexer.impl
+        return indexer.k_cache.prefix, indexer.tail_cache.prefix
 
     def set_moe_parameters(self):
         self.num_moe_layers = self.config.num_nextn_predict_layers

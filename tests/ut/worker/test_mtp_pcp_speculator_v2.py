@@ -9,6 +9,7 @@ from dataclasses import replace as dataclass_replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.compilation import backends
@@ -635,3 +636,68 @@ def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_conf
     assert speculator.vllm_config is eplb_worker_config
     assert seen == ["eagle_head"]
     assert backends.model_tag == original_tag
+
+
+@pytest.mark.parametrize("extra_consumer", [False, True])
+def test_q1_glm_reuses_only_sole_sfa_consumer_and_restores_groups(extra_consumer):
+    def group(backend, *names):
+        return SimpleNamespace(backend=backend, layer_names=list(names))
+
+    sfa = group(speculator_module.AscendSFABackend, "draft.sfa")
+    groups = [[group(object, "draft.keys")], [sfa], [group(object, "draft.tail")]]
+    if extra_consumer:
+        groups[0].append(group(object, "draft.other"))
+    draft = SimpleNamespace(
+        model=SimpleNamespace(unused_cache_layers_for_draft_decode_capture=lambda: ("draft.keys", "draft.tail")),
+        attn_groups=groups,
+    )
+    with (
+        pytest.raises(RuntimeError, match="capture exception"),
+        speculator_module.AscendTargetDependentARSpeculator._draft_decode_capture_groups(draft),
+    ):
+        if extra_consumer:
+            assert draft.attn_groups is groups
+        else:
+            assert draft.attn_groups == [[], [sfa], []]
+            assert draft._q1_capture_metadata == {}
+        raise RuntimeError("capture exception")
+    assert draft.attn_groups is groups
+    assert getattr(draft, "_q1_capture_metadata", None) is None
+
+
+def test_q1_glm_cached_metadata_uses_live_device_views_and_rebuilds_step_one(monkeypatch):
+    cls = speculator_module.AscendTargetDependentARSpeculator
+    draft = cls.__new__(cls)
+    draft.input_batch = SimpleNamespace(is_prefilling_np=np.array([False]))
+    draft.use_dcp = False
+    draft._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *a: {})
+    draft.input_buffers = SimpleNamespace(positions=torch.tensor([1048318]), seq_lens=torch.tensor([1048319]))
+    draft.draft_vllm_config = SimpleNamespace(parallel_config=None)
+    draft.attn_architecture = "SFA"
+    draft._q1_capture_metadata = {}
+    draft.model_state = None
+    calls = []
+
+    def build(self, *args):
+        step = args[4]
+        calls.append(step)
+        return {
+            "draft.sfa": SimpleNamespace(
+                positions=self.input_buffers.positions[:], seq_lens=self.input_buffers.seq_lens[:]
+            )
+        }
+
+    monkeypatch.setattr(speculator_module.TargetDependentARSpeculator, "_build_attn_metadata", build)
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", lambda *args, **kwargs: nullcontext())
+    descriptor = SimpleNamespace(num_tokens=1)
+    build_args = (1, descriptor, None, torch.tensor([1048319]))
+    for invocation in range(2):
+        first = draft._build_attn_metadata(*build_args, 1)
+        for step in (2, 3, 4):
+            draft.input_buffers.positions.add_(1)
+            draft.input_buffers.seq_lens.add_(1)
+            cached = draft._build_attn_metadata(*build_args, step)
+            assert cached is first
+            assert torch.equal(cached["draft.sfa"].positions, draft.input_buffers.positions)
+            assert torch.equal(cached["draft.sfa"].seq_lens, draft.input_buffers.seq_lens)
+    assert calls == [1, 1]

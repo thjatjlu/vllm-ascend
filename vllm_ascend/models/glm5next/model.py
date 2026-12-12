@@ -81,6 +81,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -96,6 +98,27 @@ from .ops.mhc_ops import hc_contract, hc_expand
 _MHC_TAU = 0.05
 _MHC_POST_MULT_VALUE = 2.0
 _LOGIT_SCALE = 1.0
+
+
+def _replicate_target_token_embedding(vllm_config: VllmConfig) -> bool:
+    spec = vllm_config.speculative_config
+    parallel = vllm_config.parallel_config
+    if (
+        spec is None
+        or spec.method != "mtp"
+        or spec.num_speculative_tokens != 5
+        or vllm_config.scheduler_config.max_num_seqs != 1
+        or parallel.tensor_parallel_size != 8
+        or parallel.data_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.enable_expert_parallel
+        or vllm_config.lora_config is not None
+    ):
+        return False
+    config = get_ascend_config()
+    return config.low_latency_tp and config.finegrained_tp_config.embedding_tensor_parallel_size <= 1 and is_950()
 
 
 def _is_moe(config: Glm5NextTextConfig) -> bool:
@@ -639,10 +662,12 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         # Load the target embedding on the last PP stage before draft sharing.
         if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+            self.replicated_mtp_target_embedding = _replicate_target_token_embedding(vllm_config)
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 prefix=f"{prefix}.embed_tokens",
+                disable_tp=self.replicated_mtp_target_embedding,
             )
         else:
             self.embed_tokens = PPMissingLayer()

@@ -17,7 +17,9 @@
 # AscendMTPSpeculator layers the shared Ascend draft loop
 # (AscendTargetDependentARSpeculator) on upstream MTPSpeculator. All MLA-specific
 # handling lives in the base, gated by is_mla.
+import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import logger
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -52,3 +54,21 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
         # the last non-rejected row before each first-draft replay.
         with enable(self.last_token_indices[:1], self.num_speculative_steps + 1):
             super().capture()
+
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        language_model = (
+            target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
+        )
+        target = getattr(language_model, "model", None)
+        if getattr(target, "replicated_mtp_target_embedding", False) is True:
+            embedding = target.embed_tokens
+            draft_embedding = self.model.model.embed_tokens
+            logger.info(
+                "GLM low-latency target embedding: shape=%s target_tp=%s draft_tp=%s same_module=%s same_storage=%s",
+                tuple(embedding.weight.shape),
+                embedding.tp_size,
+                draft_embedding.tp_size,
+                embedding is draft_embedding,
+                embedding.weight.data_ptr() == draft_embedding.weight.data_ptr(),
+            )

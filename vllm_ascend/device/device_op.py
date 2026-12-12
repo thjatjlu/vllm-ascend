@@ -777,6 +777,26 @@ class BaseDeviceAdaptor:
             value_quant_mode=2,
             rope_head_dim=rope_head_dim,
         )
+        split_ends = getattr(sfa_impl, "glm_mtp_split_query_ends", None)
+        if (
+            isinstance(split_ends, torch.Tensor)
+            and sfa_impl.skip_topk
+            and not return_lse
+            and sparse_mode == 3
+            and packed_query is None
+            and rope_head_dim == 0
+            and query.shape == (1, 8, 512)
+            and query.dtype == torch.bfloat16
+            and kv.dtype == torch.float8_e4m3fn
+            and kv.shape[1:] == (128, 1, 528)
+            and topk_indices.shape == (1, 1, 2176)
+            and topk_indices.is_contiguous()
+        ):
+            from vllm_ascend.ops.triton.glm5next_split_sfa import split_q1_sfa
+
+            return split_q1_sfa(
+                query, kv, topk_indices, block_table, split_ends, actual_seq_lengths_key, sfa_impl.scale
+            )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
         use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
         if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
