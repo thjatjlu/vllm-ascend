@@ -39,6 +39,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
@@ -118,6 +119,29 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        config = self.vllm_config
+        parallel = config.parallel_config
+        spec = config.speculative_config
+        self._single_verify_plan = None
+        if (
+            get_ascend_config().low_latency_tp
+            and self._align_mode
+            and config.scheduler_config.max_num_seqs == 1
+            and spec is not None
+            and spec.method == "mtp"
+            and spec.num_speculative_tokens == 5
+            and not spec.enable_adaptive_verification
+            and config.model_config.hf_text_config.model_type in ("glm5_next", "glm5_next_text")
+            and parallel.tensor_parallel_size == 8
+            and not parallel.enable_expert_parallel
+            and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and config.kv_transfer_config is None
+        ):
+            # Load model-specific builders only for workers running this model.
+            from vllm_ascend.worker.v2.model_states.glm5next_verify import GlmSingleVerifyPlan
+
+            self._single_verify_plan = GlmSingleVerifyPlan(self)
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
@@ -478,6 +502,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         use_pcp_padding: bool,
         pcp_context: "AscendPCPAttentionContext | None" = None,
     ) -> dict[str, Any]:
+        plan = getattr(self, "_single_verify_plan", None)
+        if plan is not None:
+            metadata = plan.build(
+                self, input_batch, cudagraph_mode, block_tables, slot_mappings, attn_groups, for_capture, pcp_context
+            )
+            if metadata is not None:
+                return metadata
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
             num_tokens = input_batch.num_tokens_after_padding

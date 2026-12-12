@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
+from copy import copy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -45,6 +47,7 @@ from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
@@ -112,8 +115,64 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
+        self._fixed_verify_plan = None
+        self._reported_fixed_verify = False
+
     def build(self, *args, **kwargs):
+        self._fixed_verify_plan = None
         return self._attach_pcp_permutation(super().build(*args, **kwargs))
+
+    def _build_fixed_verify(self, common, accepted):
+        plan = self._fixed_verify_plan
+        if plan is None:
+            self._ensure_conv_index_buffers()
+            self._ensure_conv_output_buffer()
+            tokens = common.num_actual_tokens
+            metadata = self._build_fused_metadata(common, accepted, None, 1, 1, (0, 0, 0, 0, tokens, None))
+            if metadata is None:
+                return None
+            # Bind only the group's captured output storage. The four inputs
+            # passed to refresh below can change at every rejection or page.
+            refresh = partial(
+                prepare_gdn,
+                layout=None,
+                spec_states=metadata.spec_state_indices_tensor,
+                non_spec_states=self.non_spec_state_indices_tensor[:0],
+                conv_indices=self._spec_conv_indices,
+                sequence_masks=self.spec_sequence_masks,
+                spec_query=metadata.spec_query_start_loc,
+                non_spec_query=self.non_spec_query_start_loc[:1],
+                spec_lengths=self.spec_actual_seq_lengths[:2],
+                non_spec_lengths=self.non_spec_actual_seq_lengths[:1],
+                accepted_out=metadata.num_accepted_tokens,
+                spec_tokens=metadata.spec_token_indx,
+                non_spec_tokens=metadata.non_spec_token_indx,
+                initial_state=None,
+                prefill_query=None,
+                conv_output=self._conv_output_buffer,
+                num_reqs=1,
+                num_spec_decodes=1,
+                num_decodes=0,
+                num_decode_tokens=0,
+                has_prefill=False,
+                spec_width=self.num_spec + 1,
+                mixed_spec=False,
+                block_size=self.kv_cache_spec.block_size,
+                pad_block_id=self._SPEC_GRAPH_PAD_SLOT_ID,
+            )
+            self._fixed_verify_plan = (copy(metadata), refresh)
+        else:
+            template, refresh = plan
+            refresh(common.block_table_tensor, common.seq_lens, common.query_start_loc, accepted)
+            metadata = copy(template)
+            if not self._reported_fixed_verify:
+                logger.info("Reusing fixed MTP verification metadata for KDA group %s", self._conv_layer_name)
+                self._reported_fixed_verify = True
+        metadata.gdn_num_reqs = common.num_reqs
+        metadata.gdn_seq_lens = common.seq_lens
+        metadata.spec_sequence_indices = metadata.non_spec_sequence_indices = None
+        metadata.pcp_context = None
+        return metadata
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):
